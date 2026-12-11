@@ -135,18 +135,46 @@ def mensagem(nome: str, evento: dict, s: dict, quarto: int, hist: dict | None) -
     return "\n".join(linhas)
 
 
+CHAT_MIGRADO: str | None = None     # id novo, se o grupo virar supergrupo durante a execução
+AVISADOS: set[str] = set()          # problemas já avisados no privado nesta execução
+
+
+def avisar_privado(chave: str, texto: str) -> None:
+    """Avisa só você (chat privado com o bot), nunca o grupo. Uma vez por problema."""
+    token, privado = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_PRIVATE_CHAT_ID")
+    if not token or not privado or chave in AVISADOS:
+        return
+    AVISADOS.add(chave)
+    try:
+        httpx.post(f"https://api.telegram.org/bot{token}/sendMessage", timeout=20,
+                   json={"chat_id": privado, "text": f"⚠️ Monitor de triplo-duplo: {texto}"})
+    except Exception as e:
+        print(f"Falha no aviso privado: {type(e).__name__}", flush=True)
+
+
 def enviar(texto: str, silencioso: bool) -> bool:
+    global CHAT_MIGRADO
     token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat:
         print(f"--- SIMULAÇÃO ({'sem som' if silencioso else 'com som'}) ---\n{texto}\n", flush=True)
         return True
     try:
         r = httpx.post(f"https://api.telegram.org/bot{token}/sendMessage", timeout=20,
-                       json={"chat_id": chat, "text": texto, "parse_mode": "HTML",
+                       json={"chat_id": CHAT_MIGRADO or chat, "text": texto, "parse_mode": "HTML",
                              "disable_notification": silencioso})
         if r.status_code == 200:
             return True
-        print(f"Telegram recusou: {r.status_code}", flush=True)
+        info = r.json()
+        novo = (info.get("parameters") or {}).get("migrate_to_chat_id")
+        if novo and not CHAT_MIGRADO:   # grupo virou supergrupo: usa o id novo e avisa
+            CHAT_MIGRADO = str(novo)
+            print(f"ATENÇÃO: grupo migrou para {novo}. Atualize o secret TELEGRAM_CHAT_ID.", flush=True)
+            avisar_privado("migracao", f"o grupo virou supergrupo. Atualize o secret "
+                                       f"TELEGRAM_CHAT_ID para {novo}.")
+            return enviar(texto, silencioso)
+        motivo = info.get("description")
+        print(f"Telegram recusou: {r.status_code} {motivo}", flush=True)
+        avisar_privado("recusa", f"o Telegram recusou o alerta ({r.status_code}): {motivo}")
     except Exception as e:      # sem str(e): a URL contém o token e o log é público
         print(f"Falha ao enviar: {type(e).__name__}", flush=True)
     return False
