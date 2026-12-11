@@ -1,0 +1,36 @@
+name: Monitor de triplo-duplo
+
+on:
+  workflow_dispatch: {}    # disparado pelo cron-job.org a cada 30 min no horário dos jogos
+
+permissions:
+  contents: write
+
+concurrency:
+  group: monitor           # um por vez; o disparo seguinte espera na fila
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main        # pega o estado gravado pela execução anterior
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q httpx
+      - run: python monitor.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      - name: Gravar alertas já enviados
+        if: always()
+        run: |
+          [ -f estado.json ] || exit 0
+          git config user.name "monitor-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add estado.json
+          git diff --cached --quiet || { git commit -qm "estado" && git push -q; }

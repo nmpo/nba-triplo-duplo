@@ -1,0 +1,201 @@
+"""
+Monitor ao vivo de possíveis triplos-duplos na NBA (dados: API pública da ESPN).
+
+Enquanto há jogos rolando, consulta o box score a cada minuto e avisa no Telegram
+quando um jogador atinge o gatilho de rebotes + assistências do quarto atual.
+Sem TELEGRAM_CHAT_ID, só imprime os alertas (modo simulação).
+
+Uso: python monitor.py            # acompanha até os jogos acabarem
+     python monitor.py --uma-vez  # uma passada e sai
+"""
+import html
+import json
+import os
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+
+ESPN = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
+GAMELOG = "https://site.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{}/gamelog"
+HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"}
+BRT = timezone(timedelta(hours=-3))
+
+# quarto -> (soma mínima de REB+AST, mínimo de cada um)
+REGRAS = {1: (5, 2), 2: (10, 4), 3: (14, 6)}
+
+INTERVALO = 60                          # segundos entre consultas
+ANTECEDENCIA = timedelta(minutes=35)    # espera um jogo que começa em breve
+DURACAO_MAXIMA = 5 * 3600               # o Actions encerra o job em 6h
+ESTADO = Path("estado.json")
+
+# posições no gamelog: MIN FG FG% 3PT 3P% FT FT% REB AST BLK STL PF TO PTS
+LOG_REB, LOG_AST, LOG_BLK, LOG_STL, LOG_PTS = 7, 8, 9, 10, 13
+
+
+def disparou(quarto: int, reb: int, ast: int) -> bool:
+    if quarto not in REGRAS:
+        return False
+    soma, minimo = REGRAS[quarto]
+    return reb + ast >= soma and min(reb, ast) >= minimo
+
+
+def get(url: str) -> dict | None:
+    for tentativa in range(3):
+        try:
+            r = httpx.get(url, headers=HEADERS, timeout=20)
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        time.sleep(2 * (tentativa + 1))
+    print(f"ESPN sem resposta: {url}", flush=True)
+    return None
+
+
+def historico(atleta_id: str, antes_de: datetime) -> dict | None:
+    """Triplos-duplos e médias nos últimos 10 jogos anteriores a este."""
+    log = get(GAMELOG.format(atleta_id))
+    if log is None:
+        return None
+    jogos = []
+    for tipo in log.get("seasonTypes", []):
+        if "Preseason" in (tipo.get("displayName") or ""):
+            continue
+        for cat in tipo.get("categories", []):
+            for ev in cat.get("events", []):
+                data = (log.get("events", {}).get(ev.get("eventId")) or {}).get("gameDate")
+                s = ev.get("stats")
+                if not data or not s:
+                    continue
+                quando = datetime.fromisoformat(data.replace("Z", "+00:00"))
+                if quando >= antes_de - timedelta(hours=12):
+                    continue
+                try:
+                    v = [int(s[i]) for i in (LOG_PTS, LOG_REB, LOG_AST, LOG_STL, LOG_BLK)]
+                except (ValueError, IndexError):
+                    continue
+                jogos.append((quando, v))
+    ultimos = [v for _, v in sorted(jogos, reverse=True)[:10]]
+    if not ultimos:
+        return None
+    return {
+        "jogos": len(ultimos),
+        "td": sum(sum(x >= 10 for x in v) >= 3 for v in ultimos),
+        "medias": [sum(v[i] for v in ultimos) / len(ultimos) for i in range(3)],
+    }
+
+
+def jogadores(resumo: dict):
+    """(id, nome, sigla do time, estatísticas) de quem já entrou em quadra."""
+    for time_ in resumo.get("boxscore", {}).get("players", []):
+        sigla = time_["team"]["abbreviation"]
+        for bloco in time_["statistics"]:
+            for a in bloco["athletes"]:
+                if not a.get("stats"):
+                    continue
+                v = dict(zip(bloco["keys"], a["stats"]))
+                try:
+                    stats = {k: int(v.get(k) or 0) for k in
+                             ("minutes", "points", "rebounds", "assists", "steals", "blocks")}
+                except ValueError:
+                    continue
+                yield a["athlete"]["id"], a["athlete"]["displayName"], sigla, stats
+
+
+def mensagem(nome: str, evento: dict, s: dict, quarto: int, hist: dict | None) -> str:
+    comp = evento["competitions"][0]
+    lados = {c["homeAway"]: c for c in comp["competitors"]}
+    fora, casa = lados["away"], lados["home"]
+    status = evento["status"]
+    relogio = ("fim do quarto" if status["type"]["name"] in ("STATUS_END_PERIOD", "STATUS_HALFTIME")
+               else f"{status.get('displayClock', '?')} no relógio")
+    linhas = [
+        f"🔥 <b>Alerta de triplo-duplo</b> (gatilho do {quarto}º quarto)",
+        f"<b>{html.escape(nome)}</b>",
+        f"{fora['team']['abbreviation']} {fora.get('score', '')} @ "
+        f"{casa['team']['abbreviation']} {casa.get('score', '')}",
+        f"{status['period']}º quarto, {relogio} | {s['minutes']} min em quadra",
+        "",
+        f"Pontos: <b>{s['points']}</b>   Rebotes: <b>{s['rebounds']}</b>   "
+        f"Assistências: <b>{s['assists']}</b>",
+        f"Roubos: {s['steals']}   Tocos: {s['blocks']}",
+        "",
+    ]
+    if hist:
+        pts, reb, ast = (f"{x:.1f}".replace(".", ",") for x in hist["medias"])
+        linhas += [
+            f"Triplos-duplos nos últimos {hist['jogos']} jogos: <b>{hist['td']}</b>",
+            f"Médias: {pts} pts | {reb} reb | {ast} ast",
+        ]
+    else:
+        linhas.append("Histórico indisponível")
+    return "\n".join(linhas)
+
+
+def enviar(texto: str, silencioso: bool) -> bool:
+    token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        print(f"--- SIMULAÇÃO ({'sem som' if silencioso else 'com som'}) ---\n{texto}\n", flush=True)
+        return True
+    try:
+        r = httpx.post(f"https://api.telegram.org/bot{token}/sendMessage", timeout=20,
+                       json={"chat_id": chat, "text": texto, "parse_mode": "HTML",
+                             "disable_notification": silencioso})
+        if r.status_code == 200:
+            return True
+        print(f"Telegram recusou: {r.status_code}", flush=True)
+    except Exception as e:      # sem str(e): a URL contém o token e o log é público
+        print(f"Falha ao enviar: {type(e).__name__}", flush=True)
+    return False
+
+
+def passada(enviados: set[str]) -> bool:
+    """Olha os jogos uma vez. Retorna False quando não há mais o que acompanhar."""
+    placar = get(f"{ESPN}/scoreboard")
+    if placar is None:
+        return True
+    agora = datetime.now(timezone.utc)
+    ativo = False
+    for ev in placar.get("events", []):
+        estado = ev["status"]["type"]["state"]       # pre | in | post
+        if estado == "pre":
+            inicio = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
+            ativo |= inicio - agora <= ANTECEDENCIA
+        if estado != "in":
+            continue
+        ativo = True
+        quarto = ev["status"]["period"]
+        if quarto not in REGRAS:
+            continue
+        resumo = get(f"{ESPN}/summary?event={ev['id']}")
+        if resumo is None:
+            continue
+        for aid, nome, _sigla, s in jogadores(resumo):
+            chave = f"{ev['id']}:{aid}:{quarto}"
+            if chave in enviados or not disparou(quarto, s["rebounds"], s["assists"]):
+                continue
+            inicio = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
+            texto = mensagem(nome, ev, s, quarto, historico(aid, inicio))
+            if enviar(texto, silencioso=quarto == 1):     # falhou: tenta na próxima
+                enviados.add(chave)
+                ESTADO.write_text(json.dumps(sorted(enviados)))
+                print(f"Alerta: {nome} (Q{quarto})", flush=True)
+    return ativo
+
+
+def main() -> None:
+    try:
+        enviados = set(json.loads(ESTADO.read_text()))
+    except Exception:
+        enviados = set()
+    fim = time.time() + DURACAO_MAXIMA
+    while passada(enviados) and "--uma-vez" not in sys.argv and time.time() < fim:
+        time.sleep(INTERVALO)
+    print("Encerrado.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
