@@ -33,5 +33,5 @@ jobs:
           [ -f estado.json ] || exit 0
           git config user.name "monitor-bot"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add estado.json
-          git diff --cached --quiet || { git commit -qm "estado" && git push -q; }
+          git add estado.json $( [ -f mensagens.json ] && echo mensagens.json )
+          git diff --cached --quiet || { git commit -qm "estado" && git pull --rebase -q && git push -q; }
